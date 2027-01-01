@@ -4,37 +4,55 @@ import React, { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 
-// eslint-disable-next-line @next/next/no-async-client-component
 const PurchaseSuccess = () => {
-  const [bookUrl, setBookUrl] = useState(null);
-
-  const searchParams = useSearchParams();
-  const sessionId = searchParams.get("session_id");
+  const sessionId = useSearchParams().get("session_id");
+  const [result, setResult] = useState<{
+    sessionId: string;
+    bookId: string | null;
+  } | null>(null);
 
   useEffect(() => {
-    const fetchData = async () => {
-      if (sessionId) {
-        console.log(sessionId);
-        try {
-          const response = await fetch(
-            `${process.env.NEXT_PUBLIC_API_URL}/checkout/success`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ sessionId }),
-            }
-          );
-          const data = await response.json();
-          console.log(data);
-          setBookUrl(data.purchase.bookId);
-        } catch (error) {
-          console.error("Error fetching data: ", error);
+    if (!sessionId) return;
+    const controller = new AbortController();
+
+    async function confirmPurchase(id: string) {
+      try {
+        const response = await fetch(
+          `${process.env.NEXT_PUBLIC_API_URL}/checkout/success`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId: id }),
+            signal: controller.signal,
+          }
+        );
+        if (!response.ok) throw new Error("Purchase not confirmed");
+        const { purchase } = await response.json();
+        if (!purchase?.bookId) throw new Error("Missing book");
+        if (!controller.signal.aborted) {
+          setResult({ sessionId: id, bookId: purchase.bookId });
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setResult({ sessionId: id, bookId: null });
         }
       }
-    };
+    }
 
-    fetchData();
-  }, []);
+    confirmPurchase(sessionId);
+    return () => controller.abort();
+  }, [sessionId]);
+
+  if (sessionId && result?.sessionId !== sessionId) {
+    return <p role="status" className="mt-20 text-center">購入を確認しています…</p>;
+  }
+  if (!sessionId || !result?.bookId) {
+    return (
+      <p role="alert" className="mt-20 text-center">
+        購入を確認できませんでした。再購入せず、時間をおいてこのページを再読み込みしてください。
+      </p>
+    );
+  }
 
   return (
     <div className="flex items-center justify-center bg-gray-100 mt-20">
@@ -47,7 +65,7 @@ const PurchaseSuccess = () => {
         </p>
         <div className="mt-6 text-center">
           <Link
-            href={`/book/${bookUrl}`}
+            href={`/book/${encodeURIComponent(result.bookId)}`}
             className="text-indigo-600 hover:text-indigo-800 transition duration-300"
           >
             購入した記事を読む

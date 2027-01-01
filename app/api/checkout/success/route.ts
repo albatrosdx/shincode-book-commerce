@@ -1,41 +1,60 @@
 import prisma from "@/app/lib/prisma";
-import { Prisma, PrismaClient } from "@prisma/client";
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
-//購入履歴の保存
-export async function POST(request: Request, response: Response) {
-  const { sessionId } = await request.json();
-  // console.log(sessionId);
+export async function POST(request: Request) {
+  const body = await request.json().catch(() => null);
+  if (typeof body?.sessionId !== "string" || !body.sessionId.trim()) {
+    return NextResponse.json({ message: "Invalid session" }, { status: 400 });
+  }
+
+  let session: Stripe.Checkout.Session;
+  try {
+    session = await stripe.checkout.sessions.retrieve(body.sessionId);
+  } catch {
+    return NextResponse.json({ message: "Checkout unavailable" }, { status: 502 });
+  }
+
+  if (
+    session.mode !== "payment" ||
+    session.status !== "complete" ||
+    session.payment_status !== "paid"
+  ) {
+    return NextResponse.json({ message: "Payment not confirmed" }, { status: 409 });
+  }
+
+  const userId = session.client_reference_id;
+  const bookId = session.metadata?.bookId;
+  if (!userId?.trim() || !bookId?.trim()) {
+    return NextResponse.json({ message: "Invalid checkout" }, { status: 422 });
+  }
 
   try {
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
-    console.log(session.metadata?.bookId); //{}
-    console.log(session.client_reference_id!);
+    const purchase = await prisma.$transaction(
+      async (tx) => {
+        // A first purchase has no row to lock. Serialize on its owner, then
+        // use a fresh READ COMMITTED snapshot, even before the index rolls out.
+        const users = await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE
+        `;
+        if (!users.length) return null;
 
-    const existingPurchase = await prisma.purchase.findFirst({
-      where: {
-        userId: session.client_reference_id!,
-        bookId: session.metadata?.bookId!,
+        const key = { userId, bookId };
+        const existing = await tx.purchase.findFirst({
+          where: key,
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        });
+        return existing ?? tx.purchase.create({ data: key });
       },
-    });
-
-    // 既に購入履歴が存在する場合は、新たに作成しない
-    if (!existingPurchase) {
-      const purchase = await prisma.purchase.create({
-        data: {
-          userId: session.client_reference_id!,
-          bookId: session.metadata?.bookId!,
-        },
-      });
-      return NextResponse.json({ purchase });
-    } else {
-      // 既に購入履歴が存在する場合の処理
-      return NextResponse.json({ message: "Purchase already recorded" });
+      { isolationLevel: "ReadCommitted" }
+    );
+    if (!purchase) {
+      return NextResponse.json({ message: "Invalid checkout" }, { status: 422 });
     }
-  } catch (err: any) {
-    return NextResponse.json({ message: err.message });
+    return NextResponse.json({ purchase });
+  } catch {
+    return NextResponse.json({ message: "Purchase unavailable" }, { status: 503 });
   }
 }
